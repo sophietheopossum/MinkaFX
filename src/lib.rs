@@ -13,6 +13,8 @@
 //! Surfaces take no input (empty input region) and never grab the keyboard,
 //! so a crash or hang here can never wedge the session.
 
+mod preview;
+
 use std::ptr::NonNull;
 use std::sync::{
     Arc,
@@ -24,10 +26,14 @@ use calloop::channel::Event as ChannelEvent;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use minka_ipc::{IpcClient, IpcEvent};
+use preview::{Painter, Preview};
 use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
+    DisplayHandle, HandleError, HasDisplayHandle, RawDisplayHandle, RawWindowHandle,
+    WaylandDisplayHandle, WaylandWindowHandle,
 };
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::compositor::{
+    CompositorHandler, CompositorState, FrameCallbackData, Region,
+};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -35,9 +41,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
     LayerSurfaceConfigure,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::{
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, registry_handlers,
-};
+use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
@@ -65,17 +69,6 @@ macro_rules! fx_debug {
         }
     };
 }
-
-// Eternal Darkness tokens (Theme.qml is the source of truth).
-// #e0263c
-const BORDER_RGB: [f32; 3] = [0.878, 0.149, 0.235];
-// #8f1e2d
-const FILL_RGB: [f32; 3] = [0.561, 0.118, 0.176];
-const FILL_ALPHA_FLOATING: f32 = 0.16;
-const FILL_ALPHA_TILING: f32 = 0.26;
-const BORDER_ALPHA: f32 = 0.9;
-const BORDER_WIDTH: f32 = 2.0;
-const CORNER_RADIUS: f32 = 10.0;
 
 // Slightly underdamped rect spring (a whisper of overshoot, zephyr-style);
 // critically damped fade so alpha never overshoots past 1.
@@ -164,8 +157,8 @@ pub fn main() {
         "ipc source",
     );
 
+    let display = Box::new(Display(conn));
     let mut app = App {
-        conn,
         qh: qh.clone(),
         registry_state: RegistryState::new(
             &globals
@@ -177,7 +170,7 @@ pub fn main() {
         compositor,
         layer_shell,
         instance: wgpu::Instance::new(
-            &wgpu::InstanceDescriptor::default()
+            wgpu::InstanceDescriptor::new_with_display_handle(display)
         ),
         gpu: None,
         overlays: Vec::new(),
@@ -208,6 +201,21 @@ fn env_logging() {
 
 // ---------------------------------------------------------------------------
 
+/// The connection as wgpu asks for it: its GL backend opens the display when
+/// the instance is made, and every surface made from the instance is on it.
+#[derive(Debug)]
+struct Display(Connection);
+
+impl HasDisplayHandle for Display {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        let display = NonNull::new(self.0.backend().display_ptr() as *mut _)
+            .ok_or(HandleError::Unavailable)?;
+        let handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display));
+        // SAFETY: the connection is held for as long as the handle is borrowed.
+        Ok(unsafe { DisplayHandle::borrow_raw(handle) })
+    }
+}
+
 struct SharedGpu {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -217,9 +225,7 @@ struct SharedGpu {
 struct OverlayGpu {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    bind_group: wgpu::BindGroup,
-    uniforms: wgpu::Buffer,
+    painter: Painter,
 }
 
 #[derive(
@@ -316,7 +322,6 @@ struct Overlay {
 }
 
 struct App {
-    conn: Connection,
     qh: QueueHandle<App>,
     registry_state: RegistryState,
     output_state: OutputState,
@@ -569,6 +574,7 @@ impl App {
                     power_preference: wgpu::PowerPreference::LowPower,
                     compatible_surface: Some(surface),
                     force_fallback_adapter: false,
+                    apply_limit_buckets: false,
                 },
             ))
             .expect("no wgpu adapter");
@@ -601,9 +607,6 @@ impl App {
     }
 
     fn init_overlay_gpu(&mut self, index: usize) {
-        let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
-            NonNull::new(self.conn.backend().display_ptr() as *mut _).unwrap(),
-        ));
         let wl_surface = self.overlays[index].layer
             .wl_surface()
             .clone();
@@ -613,7 +616,8 @@ impl App {
         let surface = unsafe {
             self.instance
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                    raw_display_handle,
+                    // The instance's own.
+                    raw_display_handle: None,
                     raw_window_handle,
                 })
         }
@@ -654,96 +658,16 @@ impl App {
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&shared.device, &config);
 
-        let device = &shared.device;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(
-                "snap-preview",
-            ),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!(
-                    "shader.wgsl",
-                ).into(),
-            ),
-        });
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(
-                "snap-preview-uniforms",
-            ),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniforms.as_entire_binding(),
-            }],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&bind_layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(
-                "snap-preview",
-            ),
-            layout: Some(
-                &pipeline_layout,
-            ),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some(
-                    "vs_main",
-                ),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(
-                    "fs_main",
-                ),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // Single draw over a transparent clear; premultiplied
-                    // output is written as-is.
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let painter = Painter::new(&shared.device, format);
 
         self.overlays[index].gpu = Some(OverlayGpu {
             surface,
             config,
-            pipeline,
-            bind_group,
-            uniforms,
+            painter,
         });
     }
 
@@ -805,39 +729,17 @@ impl App {
             overlay.longest_gap_ms = 0.0;
         }
 
-        let scale = overlay.scale as f32;
-        let fill_alpha = if overlay.tiling {
-            FILL_ALPHA_TILING
-        } else {
-            FILL_ALPHA_FLOATING
+        let preview = Preview {
+            rect: [overlay.x.value, overlay.y.value, overlay.w.value, overlay.h.value],
+            alpha: overlay.alpha.value,
+            tiling: overlay.tiling,
+            scale: overlay.scale as f32,
         };
-        let data: [f32; 16] = [
-            overlay.x.value * scale,
-            overlay.y.value * scale,
-            overlay.w.value * scale,
-            overlay.h.value * scale,
-            BORDER_RGB[0],
-            BORDER_RGB[1],
-            BORDER_RGB[2],
-            BORDER_ALPHA,
-            FILL_RGB[0],
-            FILL_RGB[1],
-            FILL_RGB[2],
-            fill_alpha,
-            CORNER_RADIUS * scale,
-            overlay.alpha.value,
-            BORDER_WIDTH * scale,
-            0.0,
-        ];
-        let mut bytes = [0u8; 64];
-        for (i, v) in data.iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
-        }
-        shared.queue.write_buffer(&gpu.uniforms, 0, &bytes);
 
         let frame = match gpu.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(err) => {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            err => {
                 minka_note::note!("[minka-fx] get_current_texture: {err:?}");
                 gpu.surface.configure(&shared.device, &gpu.config);
                 return;
@@ -846,42 +748,7 @@ impl App {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = shared
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if overlay.alpha.value > 0.003 {
-                pass.set_pipeline(
-                    &gpu.pipeline
-                );
-                pass
-                    .set_bind_group(
-                        0,
-                        &gpu.bind_group,
-                        &[],
-                    );
-                pass
-                    .draw(
-                        0..3,
-                        0..1,
-                    );
-            }
-        }
+        let commands = gpu.painter.draw(&shared.device, &shared.queue, &view, &preview);
 
         // Keep animating? Request the next frame callback BEFORE the commit
         // that wgpu's present() performs, so it rides the same commit.
@@ -892,21 +759,18 @@ impl App {
                 .wl_surface()
                 .frame(
                     qh,
-                    overlay.layer
-                        .wl_surface()
-                        .clone(),
+                    FrameCallbackData(
+                        overlay.layer
+                            .wl_surface()
+                            .clone(),
+                    ),
                 );
         } else {
             overlay.last_frame = None;
         }
 
-        shared.queue.submit(
-            Some(
-                encoder
-                    .finish()
-            )
-        );
-        frame.present();
+        shared.queue.submit(Some(commands));
+        shared.queue.present(frame);
 
         // Park the surface once the last frame of a fade-out is on its way, and
         // keep it lifted for as long as anything is animating. Deliberately
@@ -1109,9 +973,7 @@ impl ProvidesRegistryState for App {
     registry_handlers![OutputState];
 }
 
-delegate_compositor!(App);
-delegate_output!(App);
-delegate_layer!(App);
+delegate_dispatch2!(App);
 delegate_registry!(App);
 
 #[cfg(test)]
