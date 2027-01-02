@@ -6,6 +6,10 @@ surfaces, one per output. MinkaShell (Quickshell) owns everything with text,
 input, or services; MinkaFX owns what animates every frame. Both are peers on
 ShojiWM's NDJSON IPC socket via the MinkaIPC crate.
 
+**Nothing starts it since 2/1/2027:** the ShojiWM config draws the snap preview
+itself now. Started by hand it draws a second box over that one. It is kept for
+the OSDs below.
+
 ## Status — milestone M3
 
 - [x] MinkaIPC: socket thread + calloop channel, auto-reconnect (1s), never
@@ -27,9 +31,6 @@ ShojiWM's NDJSON IPC socket via the MinkaIPC crate.
 - Snap rect is treated as output-local logical coordinates. If testing shows
   the preview offset from the drop zone, the compositor is sending
   workspace-area coords and an offset needs adding here.
-- The ShojiWM config spawns `$MINKA_FX_BIN` (else `/usr/bin/MinkaFX`) guarded by `[ -x ... ]`,
-  logging to `/tmp/minkafx.log`; if the binary is missing the spawn is a
-  silent no-op.
 
 ## Building
 
@@ -38,5 +39,5 @@ cargo build --profile release-fast -p minka   # from the MinkaDE checkout
 ```
 
 MinkaFX is a library in MinkaDE's one binary, `minka`; the minkade package
-installs `/usr/bin/MinkaFX` as a link to it. To try a checkout build, point
-`MINKA_FX_BIN` at a script that runs `exec /path/to/minka MinkaFX "$@"`.
+installs `/usr/bin/MinkaFX` as a link to it. To try a checkout build, run
+`target/release-fast/minka MinkaFX`.
